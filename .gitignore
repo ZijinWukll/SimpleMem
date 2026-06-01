@@ -67,6 +67,7 @@ env/
 *.sqlite
 *.sqlite3
 lancedb_data/
+lancedb_data_debug/
 omni_memory_data/
 evolution_results/
 

@@ -32,7 +32,7 @@ class MemoryBuilder:
         self,
         llm_client: LLMClient,
         vector_store: VectorStore,
-        window_size: int = None,
+        window_size: int = 40,
         enable_parallel_processing: bool = True,
         max_parallel_workers: int = 3
     ):

@@ -5,10 +5,13 @@ Tests retrieval time, token usage, and answer quality
 from pathlib import Path
 import time
 import json
+import sys
+import contextlib
+import atexit
+from datetime import datetime
 from typing import List, Dict, Optional, Union
 from dataclasses import dataclass
-# import tiktoken  # Removed - token counting disabled
-from tqdm import tqdm
+import concurrent.futures
 import statistics
 from collections import defaultdict
 import nltk
@@ -333,7 +336,7 @@ def calculate_sentence_similarity(prediction: str, reference: str) -> float:
 
 def create_judge_llm_client():
     """Create a dedicated LLM client for judge evaluation"""
-    from utils.llm_client import LLMClient
+    from simplemem.core.utils.llm_client import LLMClient
     import config
     
     # Use judge-specific settings, fall back to main settings if not specified
@@ -372,41 +375,6 @@ def llm_judge_answers(prediction: str, reference: str, question: str, judge_clie
     prediction = str(prediction).strip()
     reference = str(reference).strip()
     
-    # Build judgment prompt
-#     prompt = f"""You are an expert evaluator for question-answering systems. Your task is to determine if the predicted answer contains the core information from the reference answer or provides a reasonable interpretation, being generous in your evaluation.
-
-# Question: {question}
-
-# Reference Answer: {reference}
-# Predicted Answer: {prediction}
-
-# Evaluation Criteria (Be generous and inclusive):
-# 1. **Core Information Match**: Does the predicted answer contain the main factual content from the reference?
-# 2. **Partial Correctness**: Even if not 100% complete, does it capture key elements correctly?
-# 3. **Reasonable Interpretation**: Could the predicted answer be a valid interpretation of the available information?
-# 4. **Format Flexibility**: Accept different time formats, date expressions, and phrasings
-# 5. **Semantic Variations**: "meeting", "appointment", "get together" are all acceptable
-# 6. **Contextual Understanding**: If the answer shows understanding of the context, give credit
-# 7. **Incomplete but Accurate**: Partial information that's correct should be scored positively
-# 8. **Different but Valid**: Alternative valid answers to the same question should be accepted
-
-# Special Cases:
-# - If reference says "2 PM" and prediction says "afternoon" or "14:00" → Accept
-# - If reference says "Alice and Bob meet" and prediction says "Alice has a meeting" → Accept (partial info)
-# - If reference includes specific details but prediction captures the general idea → Accept
-# - Numbers and dates with minor variations (e.g., "2pm" vs "2:00 PM") → Accept
-# - If the prediction demonstrates understanding of the conversation → Lean toward accepting
-
-# Only score 0.0 if the predicted answer is clearly wrong, contradicts the reference, or is completely unrelated.
-
-# Output your evaluation in JSON format:
-# {{
-#   "score": 1.0,  // 1.0 for acceptable answer, 0.0 only for clearly wrong answers
-#   "reasoning": "Brief explanation focusing on what information was captured correctly"
-# }}
-
-# Return ONLY the JSON, no other text."""
-
     prompt = f"""You are an expert Relevance & Accuracy Evaluator. Your task is to determine if the Predicted Answer successfully retrieves the necessary information to answer the Question, based on the Reference Answer.
 
 Question: {question}
@@ -796,8 +764,6 @@ Return ONLY the JSON, no other text.
     
     def _test_questions_parallel(self, qa_list: List):
         """Test questions in parallel using ThreadPoolExecutor"""
-        import concurrent.futures
-        
         print(f"\n[Parallel Testing] Processing {len(qa_list)} questions in parallel")
         sample_results = []
         
@@ -1028,6 +994,36 @@ Return ONLY the JSON, no other text.
         return all_results
 
 
+class TeeTimestamped:
+    """Duplicate stdout to a timestamped log file."""
+    def __init__(self, stream, log_dir: str = "log"):
+        self.stream = stream
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(exist_ok=True)
+        self.log_path = self.log_dir / f"{datetime.now():%Y%m%d_%H%M%S}_locomo10_test.log"
+        self.log_file = self.log_path.open("w", encoding="utf-8")
+        self._buffer = ""
+
+    def write(self, data: str) -> int:
+        self.stream.write(data)
+        self._buffer += data
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self.log_file.write(f"{ts} {line}\n")
+        return len(data)
+
+    def flush(self) -> None:
+        self.stream.flush()
+        self.log_file.flush()
+
+    def close(self) -> None:
+        if self._buffer:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self.log_file.write(f"{ts} {self._buffer}\n")
+        self.log_file.close()
+
+
 def main():
     import argparse
 
@@ -1046,20 +1042,31 @@ def main():
                        help='Enable LLM-as-judge evaluation for semantic answer comparison')
     parser.add_argument('--test-workers', type=int, default=None,
                        help='Number of parallel workers for question testing (default: use config MAX_RETRIEVAL_WORKERS)')
+    parser.add_argument('--quiet', action='store_true',
+                       help='Suppress verbose output from internal modules')
 
     args = parser.parse_args()
 
-    # Create system
-    print("Initializing SimpleMem system...")
-    system = SimpleMemSystem(clear_db=True)
+    # Set up log capture — all stdout also goes to a timestamped file
+    tee = TeeTimestamped(sys.stdout)
+    sys.stdout = tee
+    atexit.register(lambda: (tee.close(), setattr(sys, "stdout", tee.stream)))
+
+    # Suppress internal module noise if --quiet
+    stdout_ctx = contextlib.nullcontext() if not args.quiet else contextlib.redirect_stdout(open("/dev/null", "w"))
+
+    with stdout_ctx:
+        print("Initializing SimpleMem system...")
+        system = SimpleMemSystem(clear_db=True)
 
     # Create tester
     tester = LoCoMoTester(system, args.dataset, use_llm_judge=args.llm_judge, test_workers=args.test_workers)
-    
+
     if args.llm_judge:
         print("LLM-as-judge evaluation enabled")
     if args.test_workers:
         print(f"Using {args.test_workers} test workers for parallel question processing")
+    print(f"Log file: {tee.log_path}")
 
     # Run test
     results = tester.run_test(
@@ -1068,6 +1075,8 @@ def main():
         result_file=args.result_file,
         enable_parallel_questions=args.parallel_questions
     )
+
+    print(f"\nFull log saved to: {tee.log_path}")
 
 
 if __name__ == "__main__":
