@@ -534,6 +534,36 @@ If you use SimpleMem in your research, please cite:
 
 ---
 
+## 🔬 Experiment Status (Jun 2026)
+
+在 **LoCoMo-10** 上完成了论文参数复现验证（5 样本, 999 QA），pipeline 稳定，所有组件通过验证。
+
+| 指标 | 数值 | 说明 |
+|:----|:----:|:----|
+| **Overall F1** | **0.5822** | 5 样本平均，论文参数 + τ/τ_cluster |
+| **BERTScore** | **0.9357** | isatty fix 后可用 ✅ |
+| **C3 Reasoning F1** | **0.2107** | 较旧配置 +69.6% |
+| **τ_cluster 合并率** | **62.9%** | DB 缩减 2/3 |
+| **LLM 调用** | ~4,540 次（5 样本） | Memory 544 + QA 3,996 |
+| **Token 消耗** | ~3.0M tokens（5 样本） | 含全部 pipeline 阶段 |
+| **估算费用** | ~$14（5 样本） | gpt-4.1-mini |
+
+**数据集说明**: 本实验使用的 LoCoMo-10 采用 5 类别标注体系（Factual/Temporal/Reasoning/Introspective/Unanswerable），与论文的 4 类别体系（MultiHop/Temporal/OpenDomain/SingleHop）不同，数值不直接可比。
+
+| 配置 | 论文值 | 本实验 | 注释 |
+|:----|:------|:------|:----|
+| Window Size (W) | 10 | 10 ✅ | |
+| Overlap | 50% (stride=5) | 50% ✅ | |
+| Dynamic k | [3, 20] | Fixed 20 ⚠️ | 未实现动态 |
+| τ (Info threshold) | 0.35 | 0.35 ✅ | LoCoMo 上零过滤 |
+| τ_cluster (Consolidation) | 0.85 | 0.85 ✅ | 62.9% 合并率 |
+| Temporal decay λ | 0.1 | ❌ 未实现 | |
+| Embedding | text-embedding-3-small (1536d) | Qwen3-0.6B (1024d) | 本地模型 |
+
+详细实验报告见 [`log/20260607_simplemem_experiment_summary.md`](log/20260607_simplemem_experiment_summary.md)。
+
+---
+
 ## 📄 License
 
 This project is licensed under the **MIT License** - see the [LICENSE](LICENSE) file for details.

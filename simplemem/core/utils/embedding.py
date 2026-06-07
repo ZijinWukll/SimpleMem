@@ -79,7 +79,7 @@ class EmbeddingModel:
         try:
             from sentence_transformers import SentenceTransformer
             self.model = SentenceTransformer(self.model_name)
-            self.dimension = self.model.get_sentence_embedding_dimension()
+            self.dimension = self.model.get_embedding_dimension()
             self.model_type = "sentence_transformer"
             self.supports_query_prompt = False
             print(f"SentenceTransformer model loaded with dimension: {self.dimension}")

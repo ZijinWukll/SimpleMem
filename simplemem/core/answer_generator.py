@@ -62,7 +62,7 @@ class AnswerGenerator:
 
                 response = self.llm_client.chat_completion(
                     messages,
-                    temperature=0.1,
+                    temperature=0.0,
                     response_format=response_format
                 )
 

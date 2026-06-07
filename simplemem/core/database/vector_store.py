@@ -9,6 +9,7 @@ Implements three-layer indexing I(m_k):
 from typing import List, Optional, Dict, Any
 import lancedb
 import pyarrow as pa
+import numpy as np
 from simplemem.core.models.memory_entry import MemoryEntry
 from simplemem.core.utils.embedding import EmbeddingModel
 from simplemem.core.settings import settings as config
@@ -37,6 +38,9 @@ class VectorStore:
         self.table_name = table_name or config.MEMORY_TABLE_NAME
         self.table = None
         self._fts_initialized = False
+
+        # Paper Section 3.2: Consolidation threshold for duplicate suppression
+        self.consolidation_threshold = getattr(config, 'CONSOLIDATION_THRESHOLD', 0.85)
 
         # Detect if using cloud storage (GCS, S3, Azure)
         self._is_cloud_storage = self.db_path.startswith(("gs://", "s3://", "az://"))
@@ -86,14 +90,13 @@ class VectorStore:
                 )
                 print("FTS index created (native mode for cloud storage)")
             else:
-                # Use Tantivy FTS for local storage (better performance)
+                # Use native FTS for local storage (Tantivy removed in LanceDB 0.30+)
                 self.table.create_fts_index(
                     "lossless_restatement",
-                    use_tantivy=True,
-                    tokenizer_name="en_stem",
+                    use_tantivy=False,
                     replace=True
                 )
-                print("FTS index created (Tantivy mode)")
+                print("FTS index created (native mode)")
             self._fts_initialized = True
         except Exception as e:
             print(f"FTS index creation skipped: {e}")
@@ -119,15 +122,38 @@ class VectorStore:
         return entries
 
     def add_entries(self, entries: List[MemoryEntry]):
-        """Batch add memory entries."""
+        """Batch add memory entries with consolidation (Paper Section 3.2)."""
         if not entries:
             return
 
         restatements = [entry.lossless_restatement for entry in entries]
         vectors = self.embedding_model.encode_documents(restatements)
 
+        # Paper Section 3.2: Online Semantic Synthesis — consolidation threshold τ_cluster
+        # Skip entries whose semantic similarity to any existing entry exceeds threshold.
+        use_consolidation = self.consolidation_threshold < 1.0 and self.table.count_rows() > 0
+        existing_count = self.table.count_rows() if use_consolidation else 0
+
         data = []
+        skipped = 0
         for entry, vector in zip(entries, vectors):
+            # Check consolidation against existing entries
+            if use_consolidation:
+                vec_list = vector.tolist() if hasattr(vector, 'tolist') else list(vector)
+                try:
+                    results = self.table.search(vec_list).limit(1).to_list()
+                    if results:
+                        existing_vec = np.array(results[0]['vector'])
+                        new_vec = np.array(vec_list)
+                        cos_sim = float(np.dot(existing_vec, new_vec) / (
+                            np.linalg.norm(existing_vec) * np.linalg.norm(new_vec) + 1e-10
+                        ))
+                        if cos_sim > self.consolidation_threshold:
+                            skipped += 1
+                            continue
+                except Exception as e:
+                    print(f"Consolidation check failed (adding entry anyway): {e}")
+
             data.append({
                 "entry_id": entry.entry_id,
                 "lossless_restatement": entry.lossless_restatement,
@@ -140,8 +166,15 @@ class VectorStore:
                 "vector": vector.tolist()
             })
 
-        self.table.add(data)
-        print(f"Added {len(entries)} memory entries")
+        if skipped:
+            print(f"Consolidation: skipped {skipped}/{len(entries)} entries "
+                  f"(τ_cluster={self.consolidation_threshold}, existing={existing_count})")
+
+        if data:
+            self.table.add(data)
+            print(f"Added {len(data)} memory entries")
+        else:
+            print(f"All {len(entries)} entries consolidated (skipped)")
 
         # Initialize FTS index after first data insertion
         if not self._fts_initialized:

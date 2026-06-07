@@ -28,7 +28,13 @@ class HybridRetriever:
        - Lexical: R_lex = Top-n(BM25(q_lex, m_i))
        - Symbolic: R_sym = Top-n({m_i | Meta(m_i) ⊨ q_sym})
     3. Result merging: C_q = R_sem ∪ R_lex ∪ R_sym
+
+    Dynamic retrieval depth: k ∈ [k_min, k_max] adjusted by query complexity (Paper Sec 3.3)
     """
+    # Paper: adaptive query-aware retrieval depth
+    K_MIN = 3
+    K_MAX = 20
+
     def __init__(
         self,
         llm_client: LLMClient,
@@ -44,16 +50,62 @@ class HybridRetriever:
     ):
         self.llm_client = llm_client
         self.vector_store = vector_store
+        # Store configured max values; dynamic k will scale within these
         self.semantic_top_k = semantic_top_k or config.SEMANTIC_TOP_K
         self.keyword_top_k = keyword_top_k or config.KEYWORD_TOP_K
         self.structured_top_k = structured_top_k or config.STRUCTURED_TOP_K
-        
+
         # Use config values as default if not explicitly provided
         self.enable_planning = enable_planning if enable_planning is not None else getattr(config, 'ENABLE_PLANNING', True)
         self.enable_reflection = enable_reflection if enable_reflection is not None else getattr(config, 'ENABLE_REFLECTION', True)
         self.max_reflection_rounds = max_reflection_rounds if max_reflection_rounds is not None else getattr(config, 'MAX_REFLECTION_ROUNDS', 2)
         self.enable_parallel_retrieval = enable_parallel_retrieval if enable_parallel_retrieval is not None else getattr(config, 'ENABLE_PARALLEL_RETRIEVAL', True)
         self.max_retrieval_workers = max_retrieval_workers if max_retrieval_workers is not None else getattr(config, 'MAX_RETRIEVAL_WORKERS', 3)
+
+    def _compute_dynamic_top_k(self, information_plan: Dict[str, Any]) -> int:
+        """
+        Compute adaptive retrieval depth based on query complexity (Paper Sec 3.3).
+        Maps question_type to k ∈ [K_MIN=3, K_MAX=20].
+
+        - Simple factual lookups: k = 3
+        - Temporal / entity queries: k = 10
+        - Complex reasoning / relational: k = 20
+        """
+        qtype = (information_plan.get("question_type") or "").lower()
+        n_queries = information_plan.get("minimal_queries_needed", 1)
+        n_entities = len(information_plan.get("key_entities", []))
+        n_required = len(information_plan.get("required_info", []))
+
+        # Score complexity: 0 = simple, 1 = complex
+        complexity = 0.0
+
+        # 1. Question type signal
+        simple_patterns = ["factual", "simple", "direct", "extract"]
+        medium_patterns = ["temporal", "entity", "location", "when", "where", "who"]
+        complex_patterns = ["reasoning", "relational", "explanatory", "comparison",
+                            "causal", "analysis", "why", "how", "speculative",
+                            "introspective", "psychological", "attitude"]
+
+        for p in complex_patterns:
+            if p in qtype:
+                complexity = max(complexity, 0.4)
+        for p in medium_patterns:
+            if p in qtype:
+                complexity = max(complexity, 0.2)
+        for p in simple_patterns:
+            if p in qtype:
+                complexity = max(complexity, 0.0)
+
+        # 2. Information requirement richness
+        complexity = min(1.0, complexity + 0.15 * (n_queries - 1))
+        complexity = min(1.0, complexity + 0.05 * max(0, n_entities - 1))
+        complexity = min(1.0, complexity + 0.05 * max(0, n_required - 1))
+
+        # 3. Map to k ∈ [K_MIN, K_MAX]
+        k = round(self.K_MIN + (self.K_MAX - self.K_MIN) * complexity)
+        print(f"[Dynamic k] type={qtype!r} queries={n_queries} entities={n_entities} "
+              f"→ complexity={complexity:.2f} → k={k}")
+        return k
 
     def retrieve(self, query: str, enable_reflection: Optional[bool] = None) -> List[MemoryEntry]:
         """
@@ -85,31 +137,34 @@ class HybridRetriever:
         # Step 1: Intelligent analysis of what information is needed
         information_plan = self._analyze_information_requirements(query)
         print(f"[Planning] Identified {len(information_plan['required_info'])} information requirements")
-        
+
+        # Paper: adaptive query-aware retrieval depth k ∈ [3, 20]
+        dynamic_k = self._compute_dynamic_top_k(information_plan)
+
         # Step 2: Generate minimal necessary queries based on the plan
         search_queries = self._generate_targeted_queries(query, information_plan)
         print(f"[Planning] Generated {len(search_queries)} targeted queries")
         
         # Step 3: Execute searches for all queries (parallel or sequential)
         if self.enable_parallel_retrieval and len(search_queries) > 1:
-            all_results = self._execute_parallel_searches(search_queries)
+            all_results = self._execute_parallel_searches(search_queries, dynamic_k)
         else:
             all_results = []
             for i, search_query in enumerate(search_queries, 1):
                 print(f"[Search {i}] {search_query}")
-                results = self._semantic_search(search_query)
+                results = self._semantic_search(search_query, top_k=dynamic_k)
                 all_results.extend(results)
 
         # Step 3.5: Execute keyword and structured searches (hybrid retrieval)
         query_analysis = self._analyze_query(query)
 
         # Keyword search (Lexical Layer)
-        keyword_results = self._keyword_search(query, query_analysis)
+        keyword_results = self._keyword_search(query, query_analysis, top_k=dynamic_k)
         print(f"[Keyword Search] Found {len(keyword_results)} results")
         all_results.extend(keyword_results)
 
         # Structured search (Symbolic Layer)
-        structured_results = self._structured_search(query_analysis)
+        structured_results = self._structured_search(query_analysis, top_k=dynamic_k)
         print(f"[Structured Search] Found {len(structured_results)} results")
         all_results.extend(structured_results)
 
@@ -219,7 +274,7 @@ Return ONLY JSON, no other content.
 
                 response = self.llm_client.chat_completion(
                     messages,
-                    temperature=0.1,
+                    temperature=0.0,
                     response_format=response_format
                 )
                 analysis = self.llm_client.extract_json(response)
@@ -238,17 +293,19 @@ Return ONLY JSON, no other content.
                         "entities": []
                     }
 
-    def _semantic_search(self, query: str) -> List[MemoryEntry]:
+    def _semantic_search(self, query: str, top_k: int = None) -> List[MemoryEntry]:
         """
         Semantic Layer Retrieval (Section 3.3)
         R_sem = Top-n(cos(E(q_sem), E(m_i)))
         """
-        return self.vector_store.semantic_search(query, top_k=self.semantic_top_k)
+        k = top_k if top_k is not None else self.semantic_top_k
+        return self.vector_store.semantic_search(query, top_k=k)
 
     def _keyword_search(
         self,
         query: str,
-        query_analysis: Dict[str, Any]
+        query_analysis: Dict[str, Any],
+        top_k: int = None
     ) -> List[MemoryEntry]:
         """
         Lexical Layer Retrieval (Section 3.3)
@@ -259,9 +316,10 @@ Return ONLY JSON, no other content.
             # If no keywords extracted, use query itself
             keywords = [query]
 
-        return self.vector_store.keyword_search(keywords, top_k=self.keyword_top_k)
+        k = top_k if top_k is not None else self.keyword_top_k
+        return self.vector_store.keyword_search(keywords, top_k=k)
 
-    def _structured_search(self, query_analysis: Dict[str, Any]) -> List[MemoryEntry]:
+    def _structured_search(self, query_analysis: Dict[str, Any], top_k: int = None) -> List[MemoryEntry]:
         """
         Symbolic Layer Retrieval (Section 3.3)
         R_sym = Top-n({m_i | Meta(m_i) ⊨ q_sym})
@@ -280,13 +338,14 @@ Return ONLY JSON, no other content.
         if not any([persons, location, entities, timestamp_range]):
             return []
 
+        k = top_k if top_k is not None else self.structured_top_k
         # Execute structured search
         return self.vector_store.structured_search(
             persons=persons if persons else None,
             location=location,
             entities=entities if entities else None,
             timestamp_range=timestamp_range,
-            top_k=self.structured_top_k
+            top_k=k
         )
 
     def _parse_time_range(self, time_expression: str) -> Optional[tuple]:
@@ -379,16 +438,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are a search query generation assistant. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.3,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -462,16 +521,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are an information adequacy evaluator. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.1,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -523,16 +582,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are a search strategy assistant. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.3,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -556,20 +615,20 @@ Return ONLY the JSON, no other text.
         
         return "\n".join(formatted)
     
-    def _execute_parallel_searches(self, search_queries: List[str]) -> List[MemoryEntry]:
+    def _execute_parallel_searches(self, search_queries: List[str], top_k: int = None) -> List[MemoryEntry]:
         """
         Execute multiple search queries in parallel using ThreadPoolExecutor
         """
         print(f"[Parallel Search] Executing {len(search_queries)} queries in parallel with {self.max_retrieval_workers} workers")
         all_results = []
-        
+
         try:
             # Use ThreadPoolExecutor for parallel retrieval
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_retrieval_workers) as executor:
                 # Submit all search tasks
                 future_to_query = {}
                 for i, query in enumerate(search_queries, 1):
-                    future = executor.submit(self._semantic_search_worker, query, i)
+                    future = executor.submit(self._semantic_search_worker, query, i, top_k)
                     future_to_query[future] = (query, i)
                 
                 # Collect results as they complete
@@ -588,19 +647,19 @@ Return ONLY the JSON, no other text.
             for i, query in enumerate(search_queries, 1):
                 try:
                     print(f"[Sequential Search {i}] {query}")
-                    results = self._semantic_search(query)
+                    results = self._semantic_search(query, top_k=top_k)
                     all_results.extend(results)
                 except Exception as search_e:
                     print(f"[Sequential Search {i}] Failed: {search_e}")
         
         return all_results
     
-    def _semantic_search_worker(self, query: str, query_num: int) -> List[MemoryEntry]:
+    def _semantic_search_worker(self, query: str, query_num: int, top_k: int = None) -> List[MemoryEntry]:
         """
         Worker function for parallel semantic search
         """
         print(f"[Search {query_num}] {query}")
-        return self._semantic_search(query)
+        return self._semantic_search(query, top_k=top_k)
     
     def _execute_parallel_additional_searches(self, additional_queries: List[str], round_num: int) -> List[MemoryEntry]:
         """
@@ -689,16 +748,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are an intelligent information requirement analyst. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.2,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -760,16 +819,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are a query generation specialist. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.3,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -880,16 +939,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are an information completeness evaluator. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.1,
+                temperature=0.0,
                 response_format=response_format
             )
             
@@ -945,16 +1004,16 @@ Return ONLY the JSON, no other text.
             {"role": "system", "content": "You are a missing information query generator. You must output valid JSON format."},
             {"role": "user", "content": prompt}
         ]
-        
+
         try:
             # Use JSON format if configured
             response_format = None
             if hasattr(config, 'USE_JSON_FORMAT') and config.USE_JSON_FORMAT:
                 response_format = {"type": "json_object"}
-                
+
             response = self.llm_client.chat_completion(
                 messages,
-                temperature=0.3,
+                temperature=0.0,
                 response_format=response_format
             )
             

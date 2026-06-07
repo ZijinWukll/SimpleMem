@@ -3,7 +3,7 @@ Memory Builder
 Stage 1: Semantic Structured Compression (Section 3.1)
 & Stage 2: Online Semantic Synthesis (Section 3.2)
 Implements:
-- Implicit semantic density gating: Φ_gate(W) → {m_k} (filters low-density windows)
+- Implicit semantic density gating: Φ_gate(W) → {m_k} (filters low-density windows via τ=0.35)
 - Sliding window processing for dialogue segmentation
 - Generates compact memory units with resolved coreferences and absolute timestamps
 """
@@ -16,6 +16,9 @@ import json
 import asyncio
 import concurrent.futures
 from functools import partial
+import re
+import math
+from collections import Counter
 
 
 class MemoryBuilder:
@@ -32,17 +35,20 @@ class MemoryBuilder:
         self,
         llm_client: LLMClient,
         vector_store: VectorStore,
-        window_size: int = 40,
+        window_size: int = None,
         enable_parallel_processing: bool = True,
         max_parallel_workers: int = 3
     ):
         self.llm_client = llm_client
         self.vector_store = vector_store
-        self.window_size = window_size or config.WINDOW_SIZE
+        self.window_size = window_size if window_size is not None else config.WINDOW_SIZE
         self.overlap_size = getattr(config, 'OVERLAP_SIZE', 0)
         # step_size is how far the window advances each iteration; overlap retains
         # the last overlap_size dialogues so the next window has continuity context
         self.step_size = max(1, self.window_size - self.overlap_size)
+
+        # Paper Section 3.1: Implicit semantic density gating threshold
+        self.information_threshold = getattr(config, 'INFORMATION_THRESHOLD', 0.35)
 
         # Use config values as default if not explicitly provided
         self.enable_parallel_processing = enable_parallel_processing if enable_parallel_processing is not None else getattr(config, 'ENABLE_PARALLEL_PROCESSING', True)
@@ -176,6 +182,16 @@ class MemoryBuilder:
         dialogue_text = "\n".join([str(d) for d in dialogues])
         dialogue_ids = [d.dialogue_id for d in dialogues]
 
+        # Paper Section 3.1: Implicit semantic density gating Φ_gate(W) → {m_k}
+        # Compute normalized Shannon entropy as proxy for information density
+        # Only process windows with density >= INFORMATION_THRESHOLD (τ=0.35)
+        if self.information_threshold > 0:
+            density = self._compute_information_density(dialogue_text)
+            print(f"  Information density: {density:.4f} (τ={self.information_threshold})")
+            if density < self.information_threshold:
+                print(f"  Window filtered by Φ_gate: density {density:.4f} < τ={self.information_threshold}")
+                return []
+
         # Build context
         context = ""
         if self.previous_entries:
@@ -209,7 +225,7 @@ class MemoryBuilder:
 
                 response = self.llm_client.chat_completion(
                     messages,
-                    temperature=0.1,
+                    temperature=0.0,  # Paper standard: 0.0 for deterministic output
                     response_format=response_format
                 )
 
@@ -416,7 +432,7 @@ Now process the above dialogues. Return ONLY the JSON array, no other explanatio
 
                 response = self.llm_client.chat_completion(
                     messages,
-                    temperature=0.1,
+                    temperature=0.0,  # Paper standard: 0.0 for deterministic output
                     response_format=response_format
                 )
 
@@ -431,3 +447,36 @@ Now process the above dialogues. Return ONLY the JSON array, no other explanatio
                 else:
                     print(f"[Worker {window_num}] All {max_retries} attempts failed: {e}")
                     return []
+
+    def _compute_information_density(self, text: str) -> float:
+        """
+        Compute normalized Shannon entropy as proxy for information density (Section 3.1).
+
+        Filters low-density windows (greetings, filler, repetitive exchanges) via τ=0.35.
+        Two-stage check:
+          1. Minimum unique content words (len > 2) ≥ 4 — filters vacuous/repetitive text
+          2. Normalized Shannon entropy on full vocabulary — measures lexical diversity
+        Returns: float in [0, 1], where 1 = maximum entropy (high information density).
+        """
+        # Extract alphanumeric words, lowercased
+        words = re.findall(r'\w+', text.lower())
+        if len(words) < 15:  # Very short windows are unlikely to have useful info
+            return 0.0
+
+        # Stage 1: Quick content filter — require at least 4 distinct meaningful words
+        # Skips short words (speaker labels like 'a', 'b', articles, pronouns)
+        unique_content = len({w for w in words if len(w) > 2})
+        if unique_content < 4:
+            return 0.0
+
+        # Stage 2: Shannon entropy on full vocabulary: H = -Σ p(w) · log₂(p(w))
+        freq = Counter(words)
+        total = len(words)
+        entropy = 0.0
+        for count in freq.values():
+            p = count / total
+            entropy -= p * math.log2(p)
+
+        # Normalize by max possible entropy (uniform distribution over observed vocab)
+        max_entropy = math.log2(len(freq)) if len(freq) > 1 else 1.0
+        return entropy / max_entropy if max_entropy > 0 else 0.0

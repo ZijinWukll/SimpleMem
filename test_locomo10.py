@@ -28,6 +28,7 @@ from simplemem.core.models.memory_entry import Dialogue
 # Download required NLTK data
 try:
     nltk.download('punkt', quiet=True)
+    nltk.download('punkt_tab', quiet=True)
     nltk.download('wordnet', quiet=True)
 except Exception as e:
     print(f"Error downloading NLTK data: {e}")
@@ -578,17 +579,35 @@ def aggregate_metrics(all_metrics: List[Dict[str, float]], all_categories: List[
 # ============================================================================
 
 
-# TokenCounter class removed - token counting disabled
-# class TokenCounter:
-#     """Count tokens sent to LLM"""
-#     def __init__(self, model="gpt-4"):
-#         try:
-#             self.encoding = tiktoken.encoding_for_model(model)
-#         except:
-#             self.encoding = tiktoken.get_encoding("cl100k_base")
-#
-#     def count(self, text: str) -> int:
-#         return len(self.encoding.encode(text))
+# ============================================================================
+# Token Counter - Track LLM token usage (Paper: Token Cost metric)
+# ============================================================================
+
+class TokenCounter:
+    """Count tokens sent to and received from LLM for Token Cost metric."""
+    def __init__(self, model="gpt-4o-mini"):
+        try:
+            import tiktoken
+            self.encoding = tiktoken.encoding_for_model(model)
+        except Exception:
+            try:
+                import tiktoken
+                self.encoding = tiktoken.get_encoding("cl100k_base")
+            except Exception:
+                print("Warning: tiktoken not available, token counting disabled")
+                self.encoding = None
+
+    def count(self, text: str) -> int:
+        if self.encoding is None:
+            return 0
+        return len(self.encoding.encode(str(text)))
+
+    def count_messages(self, messages: List[Dict[str, str]]) -> int:
+        """Count tokens in a message list."""
+        total = 0
+        for msg in messages:
+            total += self.count(msg.get("content", ""))
+        return total
 
 
 class LoCoMoTester:
@@ -611,6 +630,13 @@ class LoCoMoTester:
         self.total_times = []
         self.metrics_list = []
         self.categories = []
+
+        # Token Cost tracking (Paper: Token Cost metric)
+        self.token_counter = TokenCounter()
+        self.total_input_tokens = 0
+        self.total_output_tokens = 0
+        self.prompt_tokens_list = []
+        self.context_tokens_list = []
 
     def generate_category5_answer(self, question: str, contexts: List, adversarial_answer: str) -> str:
         """
@@ -680,7 +706,7 @@ Return ONLY the JSON, no other text.
 
                 response = self.system.llm_client.chat_completion(
                     messages,
-                    temperature=0.5,  # Higher temperature for category 5
+                    temperature=0.0,
                     response_format=response_format,
                     max_retries=3  # Ensure robust category 5 evaluation with retries
                 )
@@ -871,6 +897,16 @@ Return ONLY the JSON, no other text.
         else:
             metrics = {}
 
+        # Token Cost tracking (Paper: retrieval efficiency metric)
+        context_tokens = sum(
+            self.token_counter.count(entry.lossless_restatement) for entry in contexts
+        )
+        # Approximate prompt tokens: question + system prompt overhead
+        prompt_tokens = self.token_counter.count(question)
+        self.total_input_tokens += context_tokens + prompt_tokens
+        self.prompt_tokens_list.append(prompt_tokens)
+        self.context_tokens_list.append(context_tokens)
+
         # Store statistics
         self.retrieval_times.append(retrieval_time)
         self.answer_times.append(answer_time)
@@ -905,6 +941,8 @@ Return ONLY the JSON, no other text.
             'answer_time': answer_time,
             'total_time': total_time,
             'num_retrieved': len(contexts),
+            'prompt_tokens': prompt_tokens,
+            'context_tokens': context_tokens,
             'metrics': metrics
         }
 
@@ -942,7 +980,23 @@ Return ONLY the JSON, no other text.
         print(f"  Total retrieval time: {sum(self.retrieval_times):.2f}s")
         print(f"  Total answer time: {sum(self.answer_times):.2f}s")
 
+        # Token Cost statistics (Paper: Token Cost metric)
+        num_questions = len(self.prompt_tokens_list)
+        if num_questions > 0:
+            avg_prompt = sum(self.prompt_tokens_list) / num_questions
+            avg_context = sum(self.context_tokens_list) / num_questions
+            total_prompt = sum(self.prompt_tokens_list)
+            total_context = sum(self.context_tokens_list)
+            print(f"\nToken Cost Statistics:")
+            print(f"  Prompt tokens (avg/total):    {avg_prompt:.0f} / {total_prompt}")
+            print(f"  Context tokens (avg/total):   {avg_context:.0f} / {total_context}")
+            print(f"  Total tokens (avg/total):     {avg_prompt + avg_context:.0f} / {total_prompt + total_context}")
+
         # Answer quality metrics
+        aggregated = {}
+        c5_results = []
+        c5_correct = 0
+        asr = None
         if self.metrics_list:
             print(f"\nAnswer Quality Metrics:")
             aggregated = aggregate_metrics(self.metrics_list, self.categories)
@@ -970,6 +1024,23 @@ Return ONLY the JSON, no other text.
                         count = category_data['f1']['count']
                         print(f"  Category {category_num}: F1={f1_mean:.4f} (n={count})")
 
+            # Adversarial Success Rate: fraction of C5 questions correctly answered
+            c5_results = [r for r in all_results if r.get('category') == 5]
+            c5_correct = 0
+            asr = None
+            if c5_results:
+                c5_correct = sum(
+                    1 for r in c5_results
+                    if r.get('answer', '').strip().lower() == "not mentioned in the conversation"
+                )
+                asr = c5_correct / len(c5_results)
+                c5_fell_for_trap = len(c5_results) - c5_correct
+                print(f"\nAdversarial Success Rate (C5 Unanswerable): "
+                      f"{asr:.4f} ({c5_correct}/{len(c5_results)} correct, "
+                      f"{c5_fell_for_trap} fell for trap)")
+            else:
+                print("\nNo C5 questions found — ASR not computed")
+
         # Save results
         if save_results:
             output_file = result_file
@@ -981,17 +1052,97 @@ Return ONLY the JSON, no other text.
                         'avg_retrieval_time': sum(self.retrieval_times)/len(self.retrieval_times),
                         'avg_answer_time': sum(self.answer_times)/len(self.answer_times),
                         'avg_total_time': sum(self.total_times)/len(self.total_times),
+                        'adversarial_success_rate': asr if c5_results else None,
+                        'token_cost': {
+                            'avg_prompt_tokens': sum(self.prompt_tokens_list) / max(len(self.prompt_tokens_list), 1),
+                            'avg_context_tokens': sum(self.context_tokens_list) / max(len(self.context_tokens_list), 1),
+                            'total_prompt_tokens': sum(self.prompt_tokens_list),
+                            'total_context_tokens': sum(self.context_tokens_list),
+                        } if self.prompt_tokens_list else None,
                     },
                     'aggregated_metrics': aggregated if self.metrics_list else {},
                     'detailed_results': all_results
                 }, f, indent=2)
             print(f"\nResults saved to {output_file}")
 
+            # Save CSV summary table
+            self._save_csv_summary(aggregated, total_samples, asr, c5_results)
+
         print("\n" + "="*80)
         print(" Test Complete!".center(80))
         print("="*80 + "\n")
 
         return all_results
+
+    def _save_csv_summary(self, aggregated, num_samples: int, asr, c5_results):
+        """Save per-category metrics as CSV in results/ for paper tables."""
+        import csv
+        from pathlib import Path
+
+        results_dir = Path("results")
+        results_dir.mkdir(exist_ok=True)
+        csv_path = results_dir / f"{datetime.now():%Y%m%d_%H%M%S}_metrics.csv"
+
+        # Metric columns to export (mean + std for each)
+        metric_names = ['f1', 'rouge1_f', 'rouge2_f', 'rougeL_f',
+                        'bleu1', 'bleu2', 'bleu3', 'bleu4',
+                        'meteor', 'sbert_similarity']
+
+        cat_labels = {1: 'Factual', 2: 'Temporal', 3: 'Reasoning',
+                      4: 'Introspective', 5: 'Unanswerable'}
+
+        with open(csv_path, 'w', newline='') as f:
+            writer = csv.writer(f)
+            # Header
+            header = ['Category', 'Count']
+            for m in metric_names:
+                header.append(f'{m}_mean')
+            for m in metric_names:
+                header.append(f'{m}_std')
+            writer.writerow(header)
+
+            # Per-category rows
+            for key in sorted(aggregated.keys()):
+                if not key.startswith('category_'):
+                    continue
+                cat_num = int(key.split('_')[1])
+                data = aggregated[key]
+                count = data.get('f1', {}).get('count', 0)
+                row = [cat_labels.get(cat_num, f'C{cat_num}'), count]
+                for m in metric_names:
+                    row.append(f"{data.get(m, {}).get('mean', 0):.4f}")
+                for m in metric_names:
+                    row.append(f"{data.get(m, {}).get('std', 0):.4f}")
+                writer.writerow(row)
+
+            # Overall row
+            overall = aggregated.get('overall', {})
+            total_count = overall.get('f1', {}).get('count', 0)
+            row = ['Overall', total_count]
+            for m in metric_names:
+                row.append(f"{overall.get(m, {}).get('mean', 0):.4f}")
+            for m in metric_names:
+                row.append(f"{overall.get(m, {}).get('std', 0):.4f}")
+            writer.writerow(row)
+
+            # Extra: ASR row
+            if c5_results:
+                c5_total = len(c5_results)
+                c5_correct = sum(
+                    1 for r in c5_results
+                    if r.get('answer', '').strip().lower() == "not mentioned in the conversation"
+                )
+                writer.writerow([])
+                writer.writerow(['Adversarial_Success_Rate', '',
+                                 f"{asr:.4f}", f"({c5_correct}/{c5_total} correct)"])
+
+            # Extra: Token cost row
+            if self.prompt_tokens_list:
+                avg_tok = sum(self.prompt_tokens_list + self.context_tokens_list) / max(len(self.prompt_tokens_list), 1)
+                total_tok = sum(self.prompt_tokens_list) + sum(self.context_tokens_list)
+                writer.writerow(['Avg_Token_Cost', '', f"{avg_tok:.0f}", f"total={total_tok}"])
+
+        print(f"CSV summary saved to {csv_path}")
 
 
 class TeeTimestamped:
@@ -1012,6 +1163,9 @@ class TeeTimestamped:
             ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self.log_file.write(f"{ts} {line}\n")
         return len(data)
+
+    def isatty(self) -> bool:
+        return False
 
     def flush(self) -> None:
         self.stream.flush()

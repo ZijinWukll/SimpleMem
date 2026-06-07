@@ -3,6 +3,7 @@ LLM Client - Handles all LLM interactions
 """
 import json
 from typing import List, Dict, Any, Optional
+import httpx
 from openai import OpenAI
 from simplemem.core.settings import settings as config
 
@@ -34,16 +35,26 @@ class LLMClient:
         if self.enable_thinking:
             print(f"Deep thinking mode enabled")
 
-        # self.client = OpenAI(**client_kwargs)
+        # Custom httpx client with connection pool limits to prevent CLOSE-WAIT socket leak
+        # through system proxy. Without limits, httpx accumulates connections indefinitely.
+        self.http_client = httpx.Client(
+            limits=httpx.Limits(
+                max_keepalive_connections=5,
+                max_connections=10,
+                keepalive_expiry=30.0,
+            ),
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
         self.client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
+            http_client=self.http_client,
         )
 
     def chat_completion(
         self,
         messages: List[Dict[str, str]],
-        temperature: float = 0.2,
+        temperature: float = 0.0,
         response_format: Optional[Dict[str, str]] = None,
         max_retries: int = 3
     ) -> str:
